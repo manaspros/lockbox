@@ -2,6 +2,7 @@ package controller_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	lockboxv1 "github.com/cloudflare/lockbox/pkg/apis/lockbox.k8s.cloudflare.com/v1"
@@ -325,4 +326,81 @@ func loadKeypair(t *testing.T, pub, pri string) (pubKey, priKey nacl.Key, err er
 
 	priKey, err = nacl.Load(pri)
 	return
+}
+
+// eventRecorder keeps the events it receives, formatted as "<reason>: <note>".
+type eventRecorder struct {
+	events []string
+}
+
+func (r *eventRecorder) Eventf(_, _ runtime.Object, _, reason, _, note string, args ...any) {
+	r.events = append(r.events, reason+": "+fmt.Sprintf(note, args...))
+}
+
+func (r *eventRecorder) AnnotatedEventf(regarding, related runtime.Object, _ map[string]string, eventtype, reason, action, note string, args ...any) {
+	r.Eventf(regarding, related, eventtype, reason, action, note, args...)
+}
+
+func TestSecretReconcilerFailureEvents(t *testing.T) {
+	pubKey, priKey, err := loadKeypair(t, "6a42b9fc2b011fb88c01741483e3bffe455bdab1ae35d0bb53a3c00d406d8836", "252173f975f0a0ddb198a7e5958c074203a0e9f44275e0b840f95d456c4acc2e")
+	assert.NilError(t, err)
+
+	newLockbox := func() *lockboxv1.Lockbox {
+		sealed := corev1.Secret{Data: map[string][]byte{"good": []byte("test"), "bad": []byte("test")}}
+		lb := lockboxv1.NewFromSecret(sealed, "example", pubKey, pubKey, priKey)
+		lb.Name = "example"
+		lb.Namespace = "example"
+		return lb
+	}
+
+	corrupted := newLockbox()
+	corrupted.Spec.Data["bad"][len(corrupted.Spec.Data["bad"])-1] ^= 0xff
+
+	testCases := []struct {
+		name      string
+		resources []client.Object
+		expected  []string
+	}{
+		{
+			name:      "key that cannot be unlocked",
+			resources: []client.Object{corrupted},
+			expected:  []string{`InvalidLockbox: lockbox contained key "bad" that could not be unlocked`},
+		},
+		{
+			name: "secret owned by another controller",
+			resources: []client.Object{
+				newLockbox(),
+				&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "example",
+						Namespace: "example",
+						OwnerReferences: []metav1.OwnerReference{{
+							APIVersion: "bitnami.com/v1alpha1",
+							Kind:       "SealedSecret",
+							Name:       "example",
+							Controller: ptr.To(true),
+						}},
+					},
+				},
+			},
+			expected: []string{"InvalidLockbox: Object example/example is already owned by another SealedSecret controller example"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			assert.NilError(t, corev1.AddToScheme(scheme))
+			assert.NilError(t, lockboxv1.AddToScheme(scheme))
+			client := clientfake.NewClientBuilder().WithObjects(tc.resources...).WithScheme(scheme).Build()
+
+			recorder := &eventRecorder{}
+			sr := controller.NewSecretReconciler(pubKey, priKey, controller.WithClient(client), controller.WithRecorder(recorder))
+
+			lsn := types.NamespacedName{Name: "example", Namespace: "example"}
+			_, err := reconcile.AsReconciler(client, sr).Reconcile(context.Background(), reconcile.Request{NamespacedName: lsn})
+			assert.Assert(t, err != nil)
+			assert.DeepEqual(t, recorder.events, tc.expected)
+		})
+	}
 }

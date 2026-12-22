@@ -140,6 +140,12 @@ func (s *SecretReconciler) Reconcile(ctx context.Context, lb *lockboxv1.Lockbox)
 func (s *SecretReconciler) reconcileExisting(lb *lockboxv1.Lockbox, _ nacl.Key, secret *corev1.Secret) func() error {
 	return func() error {
 		if err := controllerutil.SetControllerReference(lb, secret, s.client.Scheme()); err != nil {
+			s.recorder.Eventf(lb, nil, corev1.EventTypeWarning, "InvalidLockbox", "Reconciling", "%s", err)
+
+			return err
+		}
+
+		if err := lb.UnlockInto(secret, s.priKey); err != nil {
 			switch err := err.(type) {
 			case decryptSecretKeyErrorer:
 				s.recorder.Eventf(lb, nil, corev1.EventTypeWarning, "InvalidLockbox", "Reconciling", "lockbox contained key %q that could not be unlocked", err.SecretKey())
@@ -150,7 +156,7 @@ func (s *SecretReconciler) reconcileExisting(lb *lockboxv1.Lockbox, _ nacl.Key, 
 			return err
 		}
 
-		return lb.UnlockInto(secret, s.priKey)
+		return nil
 	}
 }
 
